@@ -698,6 +698,7 @@ class AscendConfig:
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
+            "enable_full_k_projections": false,
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
             "sfa_dcp_force_tmajor_restore": false,
@@ -835,6 +836,7 @@ class AscendConfig:
     )
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
+    enable_full_k_projections: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
@@ -2399,6 +2401,14 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # vllm_config run here, explicitly, before the instance is usable. This is
     # the single legitimate entry point — bypassing the factory leaves derived
     # fields at their sentinel defaults.
+    if new_config.enable_full_k_projections and not is_draft:
+        model = vllm_config.model_config
+        if (
+            model is None
+            or getattr(model.hf_config, "model_type", None) != "muse_glimmer"
+            or model.quantization is not None
+        ):
+            raise ValueError("enable_full_k_projections requires unquantized Muse Glimmer")
     new_config.derive_and_validate(vllm_config)
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     new_config.rl_config.apply(new_config)

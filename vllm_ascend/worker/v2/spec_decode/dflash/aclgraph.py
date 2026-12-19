@@ -4,6 +4,7 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import (  # type: ignore[import-not-found]
@@ -83,12 +84,15 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
             # Length preparation and FlashAttn tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.
-            return super().run_fullgraph(desc)
-        if self.graphs[desc].tasks:
+            result = super().run_fullgraph(desc)
+        elif self.graphs[desc].tasks:
             metadata = self.speculator.draft_graph_replay_metadata
             assert metadata is not None, "FIA graph replay requires attention metadata from the draft builder."
-            return self._updatable_graph_replay(desc, metadata)
-        return super().run_fullgraph(desc)
+            result = self._updatable_graph_replay(desc, metadata)
+        else:
+            result = super().run_fullgraph(desc)
+        logger.info_once("ACL graph replay is active for the V2 DFlash draft model (logged once).")
+        return result
 
     def _updatable_graph_replay(self, desc, attn_metadata):
         graph = self.graphs[desc]

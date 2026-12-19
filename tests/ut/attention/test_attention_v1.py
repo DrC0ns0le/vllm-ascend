@@ -31,6 +31,49 @@ LARGE_HEAD_PREFILL_PATH = "vllm_ascend.device.utils.npu_large_head_prefill_atten
 
 
 class TestAttentionGraphHelpers(TestBase):
+    def test_glimmer_verify_uses_per_token_prefixes_on_replay(self):
+        for window in (None, 2048):
+            with self.subTest(window=window):
+                original = AscendMetadata(
+                    num_decodes=2,
+                    num_decode_tokens=18,
+                    max_query_len=16,
+                    actual_seq_lengths_q=[16, 18],
+                    seq_lens_list=[2056, 9],
+                    block_tables=torch.tensor([[9, 3], [7, 1]]),
+                    slot_mapping=torch.arange(18),
+                )
+                view = attn_module._glimmer_verification_fia(original, None, 16)
+                original.verification_fia = view
+                self.assertEqual(view.num_decodes, 18)
+                self.assertIs(view.slot_mapping, original.slot_mapping)
+                self.assertEqual(original.actual_seq_lengths_q, [16, 18])
+                self.assertEqual(view.attn_state, AscendAttentionState.DecodeOnly)
+                replay = attn_module.FIAParamProvider("target", window).resolve({"target": original})
+                self.assertEqual(replay["actual_seq_lengths"], list(range(1, 19)))
+                self.assertEqual(replay["actual_seq_lengths_kv"], [*range(2041, 2057), 8, 9])
+                self.assertEqual(replay["block_table"].tolist(), [[9, 3]] * 16 + [[7, 1]] * 2)
+                self.assertEqual("sparse_mode" in replay, window is None)
+
+    def test_glimmer_verify_preserves_prefill_padding_and_bidirectional_draft(self):
+        metadata = AscendMetadata(
+            num_decodes=2,
+            num_prefills=1,
+            num_decode_tokens=6,
+            max_query_len=20,
+            actual_seq_lengths_q=[3, 6, 26, 32],
+            seq_lens_list=[10, 8, 20, 1],
+            block_tables=torch.arange(4).view(-1, 1),
+        )
+        flags = torch.tensor([False, True, True])
+        view = attn_module._glimmer_verification_fia(metadata, flags, 16)
+        self.assertEqual(view.actual_seq_lengths_q, [1, 2, 3, 6, 26, 32])
+        self.assertEqual(view.seq_lens_list, [8, 9, 10, 8, 20, 1])
+        self.assertEqual(view.block_tables.flatten().tolist(), [0, 0, 0, 1, 2, 3])
+        self.assertEqual((view.num_decodes, view.num_decode_tokens, view.num_prefills), (4, 6, 1))
+        metadata.causal = False
+        self.assertIsNone(attn_module._glimmer_verification_fia(metadata, flags, 16))
+
     @patch("vllm_ascend.attention.utils.using_paged_attention", return_value=True)
     def test_pa_contiguous_cache_requirement_is_limited_to_normal_impl(self, mock_using_pa):
         config = SimpleNamespace(model_config=SimpleNamespace(runner_type="generate"))

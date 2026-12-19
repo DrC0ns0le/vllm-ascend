@@ -284,6 +284,66 @@ class AscendMetadata:
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
+    # Only FIA consumes this view. Cache writes and the scheduler retain the
+    # original request layout, including rejected and graph-padding slots.
+    verification_fia: "AscendMetadata | None" = None
+
+
+def _glimmer_verification_fia(
+    metadata: AscendMetadata, is_prefilling: torch.Tensor | None, width: int
+) -> AscendMetadata | None:
+    """Give each Glimmer verification query its ordinary decode KV extent.
+
+    A masked suffix can change BF16 attention reductions even for the anchor.
+    Split the TND description once per attention group, keeping the target
+    forward batched. Repeat block addresses only, never the cached K/V.
+    """
+    if (
+        not metadata.causal
+        or metadata.block_tables is None
+        or metadata.attn_state in (AscendAttentionState.PrefillNoCache, AscendAttentionState.PrefillCacheHit)
+        or (metadata.max_query_len or 0) <= 1
+    ):
+        return None
+
+    prefills = is_prefilling.tolist() if is_prefilling is not None else []
+    ends: list[int] = []
+    lengths: list[int] = []
+    tables = []
+    start = extra = max_query = 0
+    for i, end in enumerate(metadata.actual_seq_lengths_q):
+        count = end - start
+        length = metadata.seq_lens_list[i]
+        table = metadata.block_tables[i : i + 1]
+        # Preserve short prefills, empty rows and synthetic graph padding.
+        if (
+            i < metadata.num_decodes
+            and (i >= len(prefills) or not prefills[i])
+            and 1 < count <= width
+            and length >= count
+        ):
+            ends.extend(range(start + 1, end + 1))
+            lengths.extend(range(length - count + 1, length + 1))
+            tables.append(table.expand(count, -1))
+            extra += count - 1
+            max_query = max(max_query, 1)
+        else:
+            ends.append(end)
+            lengths.append(length)
+            tables.append(table)
+            max_query = max(max_query, count)
+        start = end
+    if not extra:
+        return None
+    return replace(
+        metadata,
+        actual_seq_lengths_q=ends,
+        seq_lens_list=lengths,
+        block_tables=torch.cat(tables),
+        num_decodes=metadata.num_decodes + extra,
+        max_query_len=max_query,
+        attn_state=AscendAttentionState.DecodeOnly if max_query == 1 else metadata.attn_state,
+    )
 
 
 class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
@@ -319,6 +379,13 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         )
 
         self.speculative_config = vllm_config.speculative_config
+        self._glimmer_dflash = (
+            getattr(self.speculative_config, "method", None) == "dflash"
+            and getattr(self.model_config.hf_config, "model_type", None) == "muse_glimmer"
+            and self.model_config.dtype == torch.bfloat16
+            and not self.use_pcp
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+        )
         self.decode_threshold = 1
         if self.speculative_config:
             spec_token_num = self.speculative_config.num_speculative_tokens
@@ -485,6 +552,10 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         )
         if pcp_shard_slot_mapping is not None:
             self._finalize_pcp_metadata(attn_metadata, pcp_shard_slot_mapping)
+        elif self._glimmer_dflash and type(attn_metadata) is AscendMetadata:
+            attn_metadata.verification_fia = _glimmer_verification_fia(
+                attn_metadata, is_prefilling, self.decode_threshold
+            )
         return attn_metadata
 
     def _finalize_pcp_metadata(
@@ -544,6 +615,8 @@ class FIAParamProvider:
 
     def resolve(self, attn_metadata) -> dict[str, Any]:
         metadata = attn_metadata[self.layer_name]
+        if isinstance(metadata, AscendMetadata) and metadata.verification_fia is not None:
+            metadata = metadata.verification_fia
 
         # Padding can add a request, so bind the current block table with the sequence lengths.
         params = {
@@ -1005,6 +1078,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         output: torch.Tensor,
         kv_cache=None,
     ):
+        if isinstance(attn_metadata, AscendMetadata) and attn_metadata.verification_fia is not None:
+            attn_metadata = attn_metadata.verification_fia
         # we inherit ForwardContext in model runner v2, when enable model
         # runner v2, there is not capturing attribute in forward_context,
         # just use getattr to avoid attribute error.

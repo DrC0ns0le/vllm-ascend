@@ -23,6 +23,10 @@ def configure_kv_transfer(config) -> None:
 
 
 def register_model():
+    ModelRegistry.register_model(
+        "MuseGlimmerForConditionalGeneration",
+        "vllm_ascend.patch.patch_muse_glimmer:AscendMuseGlimmerForConditionalGeneration",
+    )
     # Both upstream HY4 architecture names need the Ascend cache/Engram adapter.
     # String registrations keep model imports lazy in non-worker processes.
     ModelRegistry.register_model(

@@ -117,6 +117,37 @@ class TestAscendMMEncoderAttentionEager(FIAMockMixin):
         self._install_vllm_config_mock()
         self._install_fia_mocks(capture=False)
 
+    def test_muse_glimmer_tp2_window_attention(self):
+        # Muse Glimmer packs ragged windows and splits 16 vision heads across TP2.
+        heads, dim = 8, 96
+        layer = self._make_layer(num_heads=heads, num_kv_heads=heads, head_size=dim, scale=dim**-0.5)
+        boundaries = torch.tensor([0, 9, 13], dtype=torch.int32)
+        qkv = torch.randn(1, 13, 3, heads, dim, generator=torch.Generator().manual_seed(42))
+        q, k, v = qkv.unbind(2)
+
+        def reference_fia(*, query, key, value, actual_seq_lengths, actual_seq_lengths_kv, scale, **kwargs):
+            self.assertEqual(actual_seq_lengths, [9, 13])
+            self.assertEqual(actual_seq_lengths_kv, actual_seq_lengths)
+            self.assertEqual(query.shape[-1], MAX_PAD_SIZE)
+            self.assertTrue(key.is_contiguous() and value.is_contiguous())
+            chunks = []
+            start = 0
+            for end in actual_seq_lengths:
+                inputs = [x[start:end].transpose(0, 1) for x in (query, key, value)]
+                chunks.append(torch.nn.functional.scaled_dot_product_attention(*inputs, scale=scale).transpose(0, 1))
+                start = end
+            return torch.cat(chunks), None
+
+        with patch("vllm_ascend.ops.mm_encoder_attention.torch_npu.npu_fused_infer_attention_score", reference_fia):
+            actual = layer.forward_oot(q, k, v, cu_seqlens=boundaries)
+        # Compare to unpadded, block-diagonal attention with the original scale.
+        window_ids = torch.arange(13) >= 9
+        mask = window_ids[:, None] == window_ids[None, :]
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask
+        )
+        torch.testing.assert_close(actual, expected.transpose(1, 2))
+
     def test_cpu_metadata_factory_and_eager_fia(self):
         # Exercise the upstream OOT dispatch too: calling only the Ascend
         # override would miss an accidental fallback to async_tensor_h2d.

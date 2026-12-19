@@ -40,6 +40,7 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     gather_lm_head_hidden_states,
     gather_lm_head_outputs,
 )
+from vllm_ascend.patch.muse_glimmer_tp import install_full_k_projections
 from vllm_ascend.utils import get_rotation_path
 
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
@@ -427,6 +428,8 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             self.model_cls = DFlash2Qwen3MLAModel
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
+        if self.model_cls is not DFlash2Qwen3MLAModel:
+            install_full_k_projections(self.model)
         draft_config = self.config.dflash_config
         self.output_multiplier = float(draft_config.get("output_multiplier", 1.0))
         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)

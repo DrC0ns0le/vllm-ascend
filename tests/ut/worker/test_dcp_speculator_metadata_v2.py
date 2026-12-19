@@ -578,3 +578,24 @@ def test_dspark_profile_without_attention_skips_cpu_lengths(monkeypatch):
         is_profile=True,
     )
     assert result is sentinel
+
+
+@pytest.mark.parametrize("flash_backend,has_tasks", [(True, True), (False, True), (False, False)])
+def test_dflash_replay_evidence_after_success(monkeypatch, flash_backend, has_tasks):
+    manager = dflash_graph.DFlashAclGraphManager.__new__(dflash_graph.DFlashAclGraphManager)
+    backend = AscendFlashAttentionBackend if flash_backend else AscendAttentionBackend
+    manager.speculator = SimpleNamespace(attn_backends={"draft": backend}, draft_graph_replay_metadata={})
+    desc = object()
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()] if has_tasks else [])}
+    direct, update, logged = Mock(), Mock(), Mock()
+    monkeypatch.setattr(dflash_graph.DFlashCudaGraphManager, "run_fullgraph", direct)
+    monkeypatch.setattr(manager, "_updatable_graph_replay", update)
+    monkeypatch.setattr(dflash_graph.logger, "info_once", logged)
+    selected = update if has_tasks and not flash_backend else direct
+    selected.side_effect = RuntimeError("replay failed")
+    with pytest.raises(RuntimeError, match="replay failed"):
+        manager.run_fullgraph(desc)
+    logged.assert_not_called()
+    selected.side_effect = None
+    assert manager.run_fullgraph(desc) is selected.return_value
+    logged.assert_called_once_with("ACL graph replay is active for the V2 DFlash draft model (logged once).")
