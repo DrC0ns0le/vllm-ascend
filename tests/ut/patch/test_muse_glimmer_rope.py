@@ -50,3 +50,24 @@ class TestMuseGlimmerRoPE(unittest.TestCase):
         self.assertIsNone(nope)
         self.assertIs(first.cos_sin_cache, original.cos_sin_cache)
         self.assertEqual(list(first.state_dict()), [])
+
+    def test_target_reorders_before_normalization_even_without_rope(self):
+        config = SimpleNamespace(head_dim=4, rope_parameters={"rope_theta": 500000.0})
+        layers = [
+            SimpleNamespace(self_attn=SimpleNamespace(rotary_emb=rope, qk_norm=nn.Identity()))
+            for rope in (nn.Identity(), None)
+        ]
+        model = SimpleNamespace(layers=layers)
+        install_glimmer_rope(model, config, interleaved=True)
+        x = torch.tensor([[1, 3, 2, 4]], dtype=torch.bfloat16)
+        paired = torch.tensor([[1, 2, 3, 4]], dtype=torch.bfloat16)
+        for layer in layers:
+            torch.testing.assert_close(layer.self_attn.qk_norm(x), paired)
+        self.assertIsNone(layers[1].self_attn.rotary_emb)
+        positions = torch.tensor([65537])
+        phase = positions.float()[:, None] * (1 / (500000.0 ** torch.tensor([0.0, 0.5])))
+        z = torch.view_as_complex(paired.float().reshape(1, 2, 2))
+        expected = torch.view_as_real(z * torch.polar(torch.ones_like(phase), phase)).flatten(1).bfloat16()
+        q, k = layers[0].self_attn.rotary_emb(positions, paired, paired)
+        torch.testing.assert_close(q, expected, rtol=0, atol=0)
+        torch.testing.assert_close(k, expected, rtol=0, atol=0)

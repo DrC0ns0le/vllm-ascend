@@ -43,7 +43,7 @@ Glimmer now computes phase, sine, cosine, products and sums in FP32 and casts ea
 
 The decoder uses one shared 64-element FP32 inverse-frequency vector per model. It computes the tables for active positions instead of allocating an additional 512 MiB FP32 table per million-token decoder. The upstream cache remains available for vLLM metadata. KV dtype, TP sharding and collective counts are unchanged. Profile repeated trigonometry and FP32 temporaries on Ascend. Reuse per-step phase tables only when the positions match, including repeated draft context positions and graph padding.
 
-### Four-process CPU simulation with FP32 RoPE
+### Earlier four-process simulation with FP32 RoPE
 
 Four Gloo ranks used full-K BF16 projections and seeded reduced-width weights. Each run included text, image, video and mixed prompts, first cold and then with 4, 20, 32 and 52 prefix tokens reused respectively. The independent Transformers path used FP32 rotation with the original Transformers rotation functions, 1.5 video pooling and the supplemented assistant. Stock Transformers rounds RoPE earlier.
 
@@ -54,6 +54,32 @@ Four Gloo ranks used full-K BF16 projections and seeded reduced-width weights. E
 | Forced first block followed by normal proposals | 160/160 | 480/480 before injection | 120 forced |
 
 All ranks matched the precision-aligned reference on recorded logits, target taps, draft hidden states and live target and draft K/V. Each forced case replaced the first 15 proposals with reference continuations to exercise full acceptance, the bonus token and subsequent rejection. The counts are correctness checks on synthetic weights and provide no production acceptance estimate. A separate CPU sweep matched both ExecuTorch rotation functions at every position from 0 through 1,048,575. This sweep processes independent rows in chunks and does not run million-token attention. CPU full-graph tracing of RoPE cannot certify ACL graph replay.
+
+## ExecuTorch parity with compact CPU attention
+
+The target now converts half-split checkpoint Q/K channels to adjacent pairs before the per-head RMS reduction, including NoPE layers. Rotary layers rotate those pairs in FP32. Keys keep that order through attention and the cache. Values and the assistant retain their original layouts. Discard existing target prefix caches after upgrading. The target casts raw head outputs to FP32 before multiplying and applying the tanh soft cap.
+
+With `enable_full_k_projections=true`, Glimmer DFlash-2 gathers the vocabulary scores in shard order and calls TopK once per row in FP32. Two-stage TopK changed the order of tokens 82826 and 4150 in a mixed-media test. Both selector scores were 0.974395751953125. Taking the other token changed the next predecessor and proposal. Selection still depends on the device's handling of ties. With the flag off, sharded shortlists remain in use.
+
+At TP=4, 15 BF16 rows of 202,048 scores occupy 5.78 MiB per request after the gather and 11.56 MiB in FP32, excluding allocator and projection temporaries. A ring sends about 4.34 MiB per rank per request for this gather, replacing the much smaller exchange of 16 score/ID pairs per shard. This adds no context-length-dependent storage. Profile this cost before increasing graph batch sizes. Optimizations must check exact ties, including ties at the shortlist boundary. Loading interleaved projection rows directly could eliminate the target's runtime reordering if loading, adapters and quantization all preserve the mapping.
+
+### CPU reference and limits
+
+[Compact CPU SDPA](../tools/muse_glimmer_cpu_attention.py) emulates the reduction order of the [pinned ExecuTorch assistant](https://github.com/pytorch/executorch/blob/3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574/examples/models/muse-glimmer/model/dflash_model.py). In this PyTorch 2.14 CPU setup, masked padding changes rounding inside FlashAttention. For target attention, rounding live length up to a multiple of 16 costs at most 15 masked rows. For the draft, the ring has 4,095 slots and the anchor is at offset 511 within a 512-key tile. Round the live prefix to a tile boundary and retain that offset before inserting the draft block. This adds at most 1,022 masked rows even as the context limit grows. The method assumes chronological, pre-wrap history. Neither path constructs a full-context attention tensor.
+
+This helper is for the CPU simulator. Ascend uses its existing fused attention with live lengths and no extra padding. CPU tile sizes and reduction order do not establish numerical parity for NPU kernels. Check actual device logits, selector ties, graph replay and cache wraparound separately.
+
+On the seeded, reduced-width fixtures the unchanged eager ExecuTorch decoders matched all recorded fields in 416 target and 20 assistant layer comparisons using compact CPU attention. All eight target logit vectors, all four final draft hidden tensors and 60/60 proposals matched bitwise. A control using plain live-length CPU SDPA matched only 7/8 target IDs and 54/60 proposals. Restoring the model arithmetic alone is insufficient to guarantee bitwise equality across attention backends.
+
+Four CPU Gloo ranks simulated TP=4 with full K projections, compact attention and shared input embeddings for the target comparison. Each run covered text, image, video and image plus video with cold and warm caches. Warm hits reused 4, 20, 32 and 52 tokens respectively. All ranks agreed with greedy target-only decoding and ExecuTorch. The maximum recorded errors for logits, target hidden-state taps, draft states and target and draft KV were zero.
+
+| Simulation | Matching output tokens | Matching proposals | Accepted |
+| --- | --- | --- | --- |
+| Unrestricted | 64/64 | 840/840 | 0 |
+| Four-token vocabulary constraint | 64/64 | 690/690 | 10 |
+| Full acceptance followed by normal decoding | 160/160 | 480/480 | 120 injected |
+
+The last case compared real proposals before substituting 15 reference tokens at the first step of each request. This exercises cache advancement and subsequent rejection. The acceptance counts from these synthetic weights and controls do not predict acceptance rates with trained weights.
 
 ## Priorities for Ascend validation
 

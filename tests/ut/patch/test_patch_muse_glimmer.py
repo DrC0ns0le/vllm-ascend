@@ -15,6 +15,7 @@ from vllm.model_executor.models.muse_glimmer import (
 
 from vllm_ascend.patch.patch_muse_glimmer import (
     AscendMuseGlimmerDummyInputsBuilder,
+    AscendMuseGlimmerForConditionalGeneration,
     AscendMuseGlimmerProcessingInfo,
     AscendMuseGlimmerProcessor,
     _ij_layout,
@@ -102,3 +103,16 @@ def test_optional_video_metadata_reaches_frame_sampler():
     first, second = result.hf_data["videos"]
     assert first[0] is frames and first[1] == metadata
     assert second is frames
+
+
+def test_glimmer_logits_scale_and_softcap_in_fp32():
+    model = SimpleNamespace(
+        logits_processor=lambda head, h: h,
+        lm_head=None,
+        output_multiplier=0.19611613513818404,
+        final_logit_softcapping=20.0,
+    )
+    raw = torch.tensor([[0.375, 12.5, -118.0]], dtype=torch.bfloat16)
+    result = AscendMuseGlimmerForConditionalGeneration.compute_logits(model, raw)
+    expected = 20 * torch.tanh(raw.float() * model.output_multiplier / 20)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)

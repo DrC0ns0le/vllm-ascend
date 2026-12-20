@@ -195,12 +195,23 @@ class AscendMuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
 
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        install_glimmer_rope(self.model, self.text_config)
+        install_glimmer_rope(self.model, self.text_config, interleaved=True)
         install_full_k_projections(self)
         encoder = self.vision_encoder
         if encoder is not None and getattr(self.config.vision_config, "use_ij_pos_encoding", False):
             if not hasattr(encoder, "use_ij_pos_encoding"):
                 encoder._get_pos_emb_layout = MethodType(_ij_layout, encoder)
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        """Match ExecuTorch's FP32 scaling and soft cap after the LM head."""
+        logits = self.logits_processor(self.lm_head, hidden_states)
+        if logits is None:
+            return None
+        logits = logits.float() * self.output_multiplier
+        cap = self.final_logit_softcapping
+        if cap is not None:
+            logits = torch.tanh(logits / cap) * cap
+        return logits
 
     def embed_multimodal(self, **kwargs):
         if kwargs.get("pixel_values_videos") is None or hasattr(self.vision_encoder, "video_pool_factor"):

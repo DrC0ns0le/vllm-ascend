@@ -31,6 +31,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla_draft_context_kv
 from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
@@ -429,10 +430,12 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             self.model_cls = DFlash2Qwen3MLAModel
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
+        self.use_dense_glimmer_topk = False
         if self.model_cls is not DFlash2Qwen3MLAModel:
             target = getattr(speculative_config, "target_model_config", None) or vllm_config.model_config
             if getattr(getattr(target, "hf_config", None), "model_type", None) == "muse_glimmer":
                 install_glimmer_rope(self.model, draft_hf_config)
+                self.use_dense_glimmer_topk = get_ascend_config().enable_full_k_projections
             install_full_k_projections(self.model)
         draft_config = self.config.dflash_config
         self.output_multiplier = float(draft_config.get("output_multiplier", 1.0))
@@ -470,6 +473,19 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         num_pad = self.lm_head.shard_indices.num_org_vocab_padding
         if num_pad > 0:
             logits[..., -num_pad:] = -float("inf")
+        if getattr(self, "use_dense_glimmer_topk", False):
+            # Local TopK followed by a second TopK can reorder equal BF16
+            # scores. A tied selector edge then changes the entire continuation.
+            # Preserve dense vocabulary order in the opt-in accuracy profile.
+            mode = getattr(self.lm_head, "parallel_mode", VocabParallelMode.STANDARD)
+            logits = gather_lm_head_outputs(logits, mode, getattr(self.lm_head, "output_gather_group", None))
+            scores = logits[:num_rows, : self.config.vocab_size].float() * self.output_multiplier
+            if self.final_logit_softcapping is not None:
+                cap = self.final_logit_softcapping
+                scores = torch.tanh(scores / cap) * cap
+            values, ids = torch.topk(scores, selector.top_k, dim=-1)
+            return ids, values
+
         values, ids = torch.topk(logits, selector.top_k, dim=-1)
         ids = ids.to(torch.int64) + self.lm_head.shard_indices.org_vocab_start_index
 

@@ -34,6 +34,7 @@
 #   How: Register a lazy subclass, rotate decoder Q/K in FP32 in the target and
 #        DFlash-2 (including context K), and optionally shard projections along outputs
 #        in the target, vision tower and DFlash-2 assistant before loading.
+#        Restore target Q/K pair order before RMSNorm and soft-cap logits in FP32.
 #   Related PR: https://github.com/vllm-project/vllm/pull/75696
 #   Future plan: Remove once upstream covers 1.5 vision, FP32 decoder RoPE and full-K TP.
 # --------------------------------

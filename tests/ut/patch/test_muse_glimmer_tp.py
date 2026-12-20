@@ -94,3 +94,30 @@ def test_full_k_projection_keeps_dense_bf16_rounding(monkeypatch, tp, bias):
 
         monkeypatch.setattr(projections, "tensor_model_parallel_all_gather", gather)
         assert torch.equal(module(local)[0], expected)
+
+
+def test_glimmer_dense_candidate_tie_order(monkeypatch):
+    # Dense TopK on the current device is the oracle. A second TopK on a
+    # shortlist may choose a different first token for equal selector edges.
+    scores = torch.tensor([[1, 1, 0, 0, 1, 1, 0, 5]], dtype=torch.bfloat16)
+    head = SimpleNamespace(
+        quant_method=dflash2.UnquantizedEmbeddingMethod(),
+        shard_indices=SimpleNamespace(num_org_vocab_padding=1, org_vocab_start_index=4),
+    )
+    model = SimpleNamespace(
+        use_dense_glimmer_topk=True,
+        config=SimpleNamespace(vocab_size=7),
+        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=3)),
+        lm_head=head,
+        lmhead_tp_candidate_capacity=1,
+        output_multiplier=1.0,
+        final_logit_softcapping=None,
+    )
+    monkeypatch.setattr(type(head.quant_method), "apply", lambda self, layer, x, bias: scores[:, 4:].clone())
+    monkeypatch.setattr(
+        dflash2, "gather_lm_head_outputs", lambda local, mode, group: torch.cat([scores[:, :4], local], dim=1)
+    )
+    ids, values = dflash2.DFlash2Qwen3ForCausalLM.compute_candidates(model, torch.zeros(1, 4))
+    expected = scores[:, :7].float().topk(3)
+    torch.testing.assert_close(ids, expected.indices)
+    torch.testing.assert_close(values, expected.values)
