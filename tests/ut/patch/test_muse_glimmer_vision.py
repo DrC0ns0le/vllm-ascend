@@ -52,6 +52,12 @@ def test_video_sampling_tracks_original_frame_numbers():
     assert len(selected) == 3
     assert timestamps == [0.3, 1.6]
 
+    sampled, _ = vision.prepare_video(
+        (np.arange(796), {"fps": 24, "do_sample_frames": True}), fps=2, temporal=2, frame_limit=600
+    )
+    assert len(sampled) == 66
+    assert sampled[39] == 477
+
 
 def test_video_shape_validation():
     with pytest.raises(ValueError, match="divisible"):

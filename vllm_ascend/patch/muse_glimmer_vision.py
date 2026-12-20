@@ -35,9 +35,11 @@ def prepare_video(item, *, fps: float, temporal: int, frame_limit: int):
     if metadata.get("do_sample_frames") and source_fps > 0 and count > temporal:
         n = min(frame_limit, count, int(count * fps / source_fps))
         n = min(count, frame_limit, max(temporal, n // temporal * temporal))
-        selected = np.linspace(0, count - 1, n, dtype=np.int64)
+        # Match the float64 interpolation used by the 1.5 vLLM and SGLang
+        # processors. NumPy can truncate an integral position one frame early.
+        selected = torch.linspace(0, count - 1, n, dtype=torch.float64, device="cpu").long().tolist()
         if isinstance(frames, (np.ndarray, torch.Tensor)):
-            frames = frames[selected.tolist()]
+            frames = frames[selected]
         else:
             frames = [frames[i] for i in selected]
         indices = [indices[i] for i in selected]

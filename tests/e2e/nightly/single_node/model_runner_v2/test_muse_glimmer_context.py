@@ -25,6 +25,8 @@ def test_full_context_dflash_prefix_reuse(capfd, tp_size):
     args = [
         "--tensor-parallel-size",
         str(tp_size),
+        "--additional-config",
+        '{"enable_full_k_projections":true}',
         "--dtype",
         "bfloat16",
         "--max-model-len",
