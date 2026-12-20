@@ -87,6 +87,15 @@ The Z Lab oracle first differs in the layer 0 input convolution (0.015625). It r
 
 **Accuracy decision.** A local FP64 check held the first layer inputs and FP32 trig tables fixed and rounded the result once to BF16. ExecuTorch FP32 rotation missed 0/5,376 target elements and 1/72,704 draft elements. BF16 rotation missed 665 and 12,713 respectively. The FP32 grouped convolution matched all 2,048 checked values, versus 776 mismatches for the stateless oracle. Prefer FP32 for local arithmetic accuracy. Preserve Transformers rounding when testing checkpoint parity. Switching the target to ExecuTorch arithmetic changes greedy IDs and needs a separate baseline. Never pad real attention to full cache capacity to reproduce a CPU reduction. Check speculative losslessness against the same target execution policy with speculation disabled.
 
+**FP32 adjudication on the same prefixes.** Cast the BF16 weights and shared input tensors back to FP32, keeping the actual BF16 target taps fixed for drafting. This isolates arithmetic from weight rounding and previous token choices. The FP32 Transformers and ExecuTorch targets agreed on 8/8 IDs, with maximum absolute logit difference below 0.0000026. The FP32 cached assistant and stateless oracle agreed on 60/60 proposals. Measured against the FP32 ExecuTorch outputs, aggregate RMSE covers all vocabulary logits on the eight target calls and all hidden elements on the four draft blocks.
+
+| BF16 path | Target IDs matching FP32 | Target logit RMSE | Draft IDs matching FP32 | Draft hidden RMSE |
+| --- | --- | --- | --- | --- |
+| Plugin simulation | 6/8 | 0.007217 | 55/60 | 0.006592 |
+| Eager ExecuTorch | 4/8 | 0.005723 | 56/60 | 0.006339 |
+
+Both FP32 targets chose the simulator's 2026 and 37129 at the disputed steps. Their leads over the ExecuTorch BF16 choices in the FP32 ExecuTorch logits were 0.001539 and 0.005949. At steps 0 and 3 both BF16 paths agreed with each other and missed the FP32 winner. On text proposal 11 the FP32 assistant chose 154400 with ExecuTorch BF16, while the simulator chose 13826. The lower overall errors for ExecuTorch coexist with better target ID agreement for the simulator. These few synthetic examples cannot rank model quality.
+
 ### Optimization experiments in priority order
 
 1. **Shorten verification without changing draft conditioning.** [Meta's batching guide](https://github.com/pytorch/executorch/blob/3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574/examples/models/muse-glimmer/BATCHING_SERVING.md) keeps all 16 noncausal draft positions and limits the rows projected and verified. Compare 3, 7 and 15 proposals with separate graph buckets. Fall back to ordinary target decode when there is insufficient space. Do not assume the current Ascend proposer implements this by changing one argument.
