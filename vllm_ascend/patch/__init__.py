@@ -29,12 +29,13 @@
 # What's Patched and how it works:
 # --------------------------------
 # * patch_muse_glimmer.py:
-#   Target: Muse Glimmer BF16 frontend, vision encoder and TP projections.
-#   Why: v0.35 lacks 1.5 vision semantics and rounds partial BF16 dot products.
-#   How: Register a lazy subclass and optionally shard projections along outputs
+#   Target: Muse Glimmer BF16 frontend, vision encoder, decoder RoPE and TP projections.
+#   Why: v0.35 lacks 1.5 vision semantics and rounds BF16 projections and RoPE early.
+#   How: Register a lazy subclass, rotate decoder Q/K in FP32 in the target and
+#        DFlash-2 (including context K), and optionally shard projections along outputs
 #        in the target, vision tower and DFlash-2 assistant before loading.
 #   Related PR: https://github.com/vllm-project/vllm/pull/75696
-#   Future plan: Remove once upstream covers 1.5 vision, profiling and full-K TP.
+#   Future plan: Remove once upstream covers 1.5 vision, FP32 decoder RoPE and full-K TP.
 # --------------------------------
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.

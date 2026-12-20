@@ -31,11 +31,29 @@ Four single-threaded Gloo workers timed one pair of synthetic BF16 projections a
 | Full-K | 8.63 ms | 47.50 ms |
 | Replicated projection weights | 14.28 ms | 163.10 ms |
 
-The separate correctness simulation used seeded reduced-width weights with all 52 target, 50 vision and five draft layers. Four prompts covered text, image, video and mixed media, each with cold and warm prefix caches and eight greedy output tokens. The Transformers comparison used 1.5 video pooling and supplemented the assistant backbone with grouped convolutions and a selector.
+Before the FP32 RoPE change, the separate correctness simulation used seeded reduced-width weights with all 52 target, 50 vision and five draft layers. Four prompts covered text, image, video and mixed media, each with cold and warm prefix caches and eight greedy output tokens. The Transformers comparison used 1.5 video pooling and supplemented the assistant backbone with grouped convolutions and a selector.
 
 - Full-K matched 64/64 target tokens and 840/840 draft proposals. Row TP across all branches matched 8/64 target tokens. In a separate identical-input decode check, FP32 partial products still differed from dense BF16 in 30 of 372,736 output elements.
 - Keeping Full-K on the target and vision encoder while using row TP in the drafter matched 64/64 target tokens and 820/840 proposals. Draft hidden states and query KV differed by up to 0.046875. The unrestricted run accepted zero proposals. A four-ID constrained run accepted eight and matched 64/64 target tokens. Neither run establishes a production acceptance rate.
 - Replicating target and draft projection weights preserved all 840 proposals with one gather per projection. It adds 11.64 GiB for the target and 1.12 GiB for the assistant per rank, and quadruples local projection arithmetic. This competes with long-context KV capacity.
+
+## FP32 decoder RoPE
+
+Glimmer now computes phase, sine, cosine, products and sums in FP32 and casts each rotated query or key back once before attention or caching. This applies to all 39 rotary target layers and five DFlash-2 layers, including the fused context key write. It preserves the checkpoint's half-split layout, 13 NoPE layers and the separate vision path. No new serving switch is needed. Greedy tokens can change relative to the earlier BF16 rotation. Compare speculation on and off using the same RoPE policy and rebuild persisted prefix caches after upgrading.
+
+The decoder uses one shared 64-element FP32 inverse-frequency vector per model. It computes the tables for active positions instead of allocating an additional 512 MiB FP32 table per million-token decoder. The upstream cache remains available for vLLM metadata. KV dtype, TP sharding and collective counts are unchanged. Profile repeated trigonometry and FP32 temporaries on Ascend. Reuse per-step phase tables only when the positions match, including repeated draft context positions and graph padding.
+
+### Four-process CPU simulation with FP32 RoPE
+
+Four Gloo ranks used full-K BF16 projections and seeded reduced-width weights. Each run included text, image, video and mixed prompts, first cold and then with 4, 20, 32 and 52 prefix tokens reused respectively. The independent Transformers path used FP32 rotation with the original Transformers rotation functions, 1.5 video pooling and the supplemented assistant. Stock Transformers rounds RoPE earlier.
+
+| Run | Greedy IDs equal with speculation on and off | Proposals matching reference | Accepted |
+| --- | --- | --- | --- |
+| Full vocabulary | 64/64 | 840/840 | 0 |
+| Four allowed IDs | 64/64 | 720/720 | 8 |
+| Forced first block followed by normal proposals | 160/160 | 480/480 before injection | 120 forced |
+
+All ranks matched the precision-aligned reference on recorded logits, target taps, draft hidden states and live target and draft K/V. Each forced case replaced the first 15 proposals with reference continuations to exercise full acceptance, the bonus token and subsequent rejection. The counts are correctness checks on synthetic weights and provide no production acceptance estimate. A separate CPU sweep matched both ExecuTorch rotation functions at every position from 0 through 1,048,575. This sweep processes independent rows in chunks and does not run million-token attention. CPU full-graph tracing of RoPE cannot certify ACL graph replay.
 
 ## Priorities for Ascend validation
 
@@ -46,7 +64,7 @@ The separate correctness simulation used seeded reduced-width weights with all 5
 
 ## Reference audit for offline optimization
 
-Use this fork's original TP4 behavior as the regression baseline. For the independent checks below, keep the reference weights, precision, positions, prompts, cache state and sampling rule fixed. Changing the reference to match a faster kernel invalidates the comparison.
+Use the precision policy of the revision under test as the regression baseline. For the independent checks below, keep the reference weights, precision, positions, prompts, cache state and sampling rule fixed. Changing the reference to match a faster kernel invalidates the comparison.
 
 ### Source map
 
@@ -66,9 +84,9 @@ The following checks use synthetic reduced-width weights and one process. They a
 - **Assistant** — Feed four successive blocks of hidden states from text, image, video and mixed prompts to a shared context cache. Compare all five layers' committed K/V, the final hidden state and conditional selector scores. The stateless oracle agreed on 60/60 greedy proposals in FP32 and 54/60 in BF16. Against cached ExecuTorch the maximum BF16 differences were 0.03125 for hidden states and keys, zero for values. Selector edge scores matched on identical inputs. The layer trace below isolates these differences.
 - **Verification** — A proposal mismatch can affect acceptance and speed. Require the same committed greedy target IDs with speculation on and off. For stochastic sampling, check the output distribution and rejection correction. The CPU greedy harness cannot certify the stochastic path.
 
-### BF16 layer trace and reference choice
+### BF16 layer trace before the FP32 RoPE change
 
-Use Transformers 5.19 as the target baseline for this checkpoint. For the five-layer assistant use the released DFlash-2 architecture, cached ExecuTorch and the vLLM selector. The earlier 54/60 compares against the [stateless Z Lab test oracle](https://github.com/pytorch/executorch/blob/3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574/examples/models/muse-glimmer/tests/dflash_reference.py). Direct comparison with the [cached ExecuTorch assistant](https://github.com/pytorch/executorch/blob/3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574/examples/models/muse-glimmer/model/dflash_model.py) gives 59/60. The one difference is on the text block. These experiments use one CPU process, width 128, seeded synthetic weights and identical prefixes. They do not exercise NPU kernels, TP collectives, exported graphs or trained weights.
+This investigation used Transformers 5.19 as the target baseline for this checkpoint. For the five-layer assistant use the released DFlash-2 architecture, cached ExecuTorch and the vLLM selector. The earlier 54/60 compares against the [stateless Z Lab test oracle](https://github.com/pytorch/executorch/blob/3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574/examples/models/muse-glimmer/tests/dflash_reference.py). Direct comparison with the [cached ExecuTorch assistant](https://github.com/pytorch/executorch/blob/3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574/examples/models/muse-glimmer/model/dflash_model.py) gives 59/60. The one difference is on the text block. These experiments use one CPU process, width 128, seeded synthetic weights and identical prefixes. They do not exercise NPU kernels, TP collectives, exported graphs or trained weights.
 
 **Target.** Compared normalized inputs, Q, committed K/V, SDPA output, gated output projection, post-attention norm, MLP and residual output across 52 layers on seven prompt tokens and seven successive single-token calls. The simulation matched [Transformers](https://github.com/huggingface/transformers/blob/v5.19.0/src/transformers/models/muse_glimmer/modeling_muse_glimmer.py) exactly at every recorded point and logit. The [ExecuTorch target](https://github.com/pytorch/executorch/blob/3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574/examples/models/muse-glimmer/model/model.py) chose 166689 instead of 2026 at step 2 and 84123 instead of 37129 at step 5 (zero-based). The following diagnostic changes are cumulative and confined to the CPU reference process.
 

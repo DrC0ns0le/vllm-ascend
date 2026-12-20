@@ -40,6 +40,7 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     gather_lm_head_hidden_states,
     gather_lm_head_outputs,
 )
+from vllm_ascend.patch.muse_glimmer_rope import install_glimmer_rope
 from vllm_ascend.patch.muse_glimmer_tp import install_full_k_projections
 from vllm_ascend.utils import get_rotation_path
 
@@ -429,6 +430,9 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
         if self.model_cls is not DFlash2Qwen3MLAModel:
+            target = getattr(speculative_config, "target_model_config", None) or vllm_config.model_config
+            if getattr(getattr(target, "hf_config", None), "model_type", None) == "muse_glimmer":
+                install_glimmer_rope(self.model, draft_hf_config)
             install_full_k_projections(self.model)
         draft_config = self.config.dflash_config
         self.output_multiplier = float(draft_config.get("output_multiplier", 1.0))

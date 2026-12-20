@@ -21,6 +21,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.multimodal.processing import PromptReplacement, PromptUpdateDetails
 
+from vllm_ascend.patch.muse_glimmer_rope import install_glimmer_rope
 from vllm_ascend.patch.muse_glimmer_tp import install_full_k_projections
 from vllm_ascend.patch.muse_glimmer_video import VideoLayout, video_profile_layout
 from vllm_ascend.patch.muse_glimmer_vision import encode_video, prepare_video, video_pool_factor
@@ -194,6 +195,7 @@ class AscendMuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
 
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        install_glimmer_rope(self.model, self.text_config)
         install_full_k_projections(self)
         encoder = self.vision_encoder
         if encoder is not None and getattr(self.config.vision_config, "use_ij_pos_encoding", False):
