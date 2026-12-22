@@ -63,7 +63,13 @@ def main():
     def call_processor(hf_processor, data, options):
         return hf_processor(**data, **options, return_tensors="pt")
 
-    info = ProfileInfo(SimpleNamespace(tokenizer=processor.tokenizer, call_hf_processor=call_processor))
+    info = ProfileInfo(
+        SimpleNamespace(
+            tokenizer=processor.tokenizer,
+            call_hf_processor=call_processor,
+            get_mm_config=lambda: SimpleNamespace(media_io_kwargs={}),
+        )
+    )
     # A rectangular image and an odd frame count exercise distinct merge
     # factors while preserving timestamps from an already sampled video.
     adapter = AscendMuseGlimmerProcessor(info, AscendMuseGlimmerDummyInputsBuilder(info))

@@ -62,6 +62,26 @@ def test_delegate_to_upstream(native, counts):
         original.assert_called_once_with(1024, counts, {})
 
 
+@pytest.mark.parametrize("loader_frames,expected", [(0, 600), (601, 601), (-1, 1008)])
+def test_profile_respects_loader_frames_and_temporal_padding(loader_frames, expected):
+    config = SimpleNamespace(media_io_kwargs={"video": {"num_frames": loader_frames}})
+    info = _Info(SimpleNamespace(get_mm_config=lambda: config))
+    assert info.video_layout(131072).frames == expected
+    assert info.video_layout(131072, frame_limit=3).frames == 3
+
+
+@pytest.mark.parametrize("cap,expected", [(None, 8192), (256, 265), (257, 274), (8191, 8192)])
+def test_profile_encoder_cap_includes_timestamp_text(cap, expected):
+    assert _Info(None).get_dummy_seq_len(8192, cap) == expected
+
+
+def test_video_loader_gets_processor_frame_limits():
+    info = SimpleNamespace(supported_mm_limits={"video": None}, get_hf_processor=_Info(None).get_hf_processor)
+    assert AscendMuseGlimmerProcessingInfo.get_video_frame_limits(info) == {"num_frames": 600, "fps": 2}
+    info.supported_mm_limits = {}
+    assert AscendMuseGlimmerProcessingInfo.get_video_frame_limits(info) == {}
+
+
 def test_ij_positions_match_rectangular_bilinear_interpolation():
     encoder = SimpleNamespace(pos_emb_height=4, pos_emb_width=4)
     indices, weights = _ij_layout(encoder, 2, 3)

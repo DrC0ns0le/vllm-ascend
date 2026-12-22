@@ -145,6 +145,24 @@ def _run_server(mode_args, prompts, tp_size):
                 color,
             )
 
+        # Check temporal order in both directions, following Ascend PR 27237.
+        red = np.full_like(video, (255, 0, 0))
+        for first, second, frames in (
+            ("red", "blue", (red, video)),
+            ("blue", "red", (video, red)),
+        ):
+            chats[f"{first}-{second}"] = _check_chat(
+                client,
+                [
+                    {"type": "video_url", "video_url": {"url": encode_video_url(np.concatenate(frames))}},
+                    {
+                        "type": "text",
+                        "text": "Name the two colors in chronological order. Answer with only the colors.",
+                    },
+                ],
+                rf"{first}[\s\S]*{second}",
+            )
+
         chats["mixed"] = _check_chat(
             client,
             [
@@ -157,23 +175,26 @@ def _run_server(mode_args, prompts, tp_size):
 
         # Repeat the batch so cached prefixes and fresh prefills both reach decode.
         results = []
-        for repeat in range(2):
+        # Three rows target the padded four-request graph. Repeat the exact
+        # batch separately to check cache reuse without changing its shape.
+        for repeat, batch in enumerate((prompts, prompts, prompts[:3])):
             response = client.completions.create(
                 model=MODEL,
-                prompt=prompts,
+                prompt=batch,
                 max_tokens=32,
                 temperature=0,
                 extra_body={"add_special_tokens": False, "ignore_eos": True, "return_token_ids": True},
             )
-            assert response.usage.prompt_tokens == sum(_LENGTHS)
+            assert response.usage.prompt_tokens == sum(map(len, batch))
             if repeat:
                 assert response.usage.prompt_tokens_details.cached_tokens > 0
             answers = [
                 choice.model_dump()["token_ids"] for choice in sorted(response.choices, key=lambda choice: choice.index)
             ]
-            assert len(answers) == len(prompts) and all(len(answer) == 32 for answer in answers)
+            assert len(answers) == len(batch) and all(len(answer) == 32 for answer in answers)
             results.append(answers)
         assert results[0] == results[1]
+        assert results[2] == results[0][:3]
         if "--speculative-config" in mode_args:
             check_speculation(server)
         return chats, results[0]

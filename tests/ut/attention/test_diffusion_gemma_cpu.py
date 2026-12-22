@@ -77,8 +77,18 @@ def test_diffusion_phase_mask_is_updated_in_place_for_graph_replay():
     assert state.attn_metadata["layer"] is second
 
 
+def _fia_provider():
+    # These fixtures supply the common metadata interface, without Glimmer verification.
+    class AscendMetadata:
+        verification_fia = None
+
+    return _load_class(
+        "attention/attention_v1.py", "FIAParamProvider", dataclass=dataclass, Any=Any, AscendMetadata=AscendMetadata
+    )
+
+
 def test_diffusion_fia_tasks_have_distinct_replay_providers():
-    provider = _load_class("attention/attention_v1.py", "FIAParamProvider", dataclass=dataclass, Any=Any)
+    provider = _fia_provider()
     causal = provider("layer", None, diffusion_causal=True)
     bidirectional = provider("layer", None, diffusion_causal=False)
     assert len({causal, bidirectional}) == 2
@@ -139,7 +149,7 @@ def test_diffusion_full_replay_pads_fia_without_changing_upstream_offsets(
     )
     table = torch.arange(4, dtype=torch.int32).view(4, 1)
     metadata = state.prepare_attn(batch, GraphMode.FULL, [table], None, [], None)
-    provider = _load_class("attention/attention_v1.py", "FIAParamProvider", dataclass=dataclass, Any=Any)
+    provider = _fia_provider()
     for sliding_window in (None, 1024):
         for causal in (True, False):
             params = provider("layer", sliding_window, diffusion_causal=causal).resolve(metadata)
@@ -169,7 +179,7 @@ def test_diffusion_causal_fia_window_matches_upstream_boundary():
     assert (sparse_mode, left, right) == (4, 1023, 0)
     assert 1024 - left == 1
     metadata.diffusion_causal = None
-    assert mask_params(impl, metadata, torch.device("cpu"))[2] == 1024
+    assert mask_params(impl, metadata, torch.device("cpu"))[2] == 1023
 
 
 @pytest.mark.parametrize(

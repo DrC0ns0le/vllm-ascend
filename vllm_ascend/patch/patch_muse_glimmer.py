@@ -24,7 +24,7 @@ from vllm.multimodal.processing import PromptReplacement, PromptUpdateDetails
 from vllm_ascend.patch.muse_glimmer_rope import install_glimmer_rope
 from vllm_ascend.patch.muse_glimmer_tp import install_full_k_projections
 from vllm_ascend.patch.muse_glimmer_video import VideoLayout, video_profile_layout
-from vllm_ascend.patch.muse_glimmer_vision import encode_video, prepare_video, video_pool_factor
+from vllm_ascend.patch.muse_glimmer_vision import encode_video, prepare_video, resize_video_rgb, video_pool_factor
 
 
 def _ij_layout(encoder, grid_height, grid_width):
@@ -48,9 +48,23 @@ class AscendMuseGlimmerProcessingInfo(MuseGlimmerProcessingInfo):
     def pool_factor(self):
         return video_pool_factor(self.get_hf_config().vision_config)
 
+    def get_video_frame_limits(self):
+        if "video" not in self.supported_mm_limits:
+            return {}
+        processor = self.get_hf_processor().video_processor
+        return {"num_frames": processor.num_frames, "fps": processor.fps}
+
     def video_layout(self, budget: int, frame_limit: int | None = None) -> VideoLayout:
         processor = self.get_hf_processor().video_processor
-        frames = int(processor.num_frames)
+        # The v0.35 loader can return more frames than the processor default.
+        # A negative frame count requests every frame. Bound profiling by the
+        # prompt budget (at least one visual token per temporal group).
+        mm_config = self.ctx.get_mm_config() if self.ctx is not None else None
+        media = getattr(mm_config, "media_io_kwargs", {}) or {}
+        loader_frames = int(media.get("video", {}).get("num_frames") or 0)
+        frames = max(int(processor.num_frames), loader_frames)
+        if loader_frames < 0:
+            frames = max(1, budget) * int(processor.temporal_patch_size)
         if frame_limit is not None:
             frames = min(frames, frame_limit)
         return video_profile_layout(
@@ -62,6 +76,26 @@ class AscendMuseGlimmerProcessingInfo(MuseGlimmerProcessingInfo):
             fps=float(processor.fps),
             encode=self.get_tokenizer().encode,
         )
+
+    def get_dummy_seq_len(self, seq_len: int, max_encoder_tokens: int | None = None) -> int:
+        """Include timestamps and delimiters when profiling a capped encoder batch."""
+        if hasattr(self, "_get_video_groups"):
+            return super().get_dummy_seq_len(seq_len, max_encoder_tokens)
+        if not max_encoder_tokens or max_encoder_tokens >= seq_len:
+            return seq_len
+        processor = self.get_hf_processor().video_processor
+        groups = math.ceil(max_encoder_tokens / int(processor.max_video_frame_tokens))
+        temporal = int(processor.temporal_patch_size)
+        fps = float(processor.fps)
+        encode = self.get_tokenizer().encode
+        # Each group contributes a timestamp and one separator or final end token.
+        overhead = 1
+        for group in range(groups):
+            text = f"Time: {group * temporal / fps:.1f}s"
+            overhead += len(encode(text, add_special_tokens=False)) + 1
+            if max_encoder_tokens + overhead >= seq_len:
+                return seq_len
+        return max_encoder_tokens + overhead
 
     def get_mm_max_tokens_per_item(self, seq_len: int, mm_counts: Mapping[str, int]) -> Mapping[str, int]:
         limits = super().get_mm_max_tokens_per_item(seq_len, mm_counts)
@@ -128,6 +162,9 @@ class AscendMuseGlimmerProcessor(MuseGlimmerMultiModalProcessor):
         processor = self.info.get_hf_processor().video_processor
         options = dict(hf_kwargs.get("videos_kwargs") or {})
         settings = {**hf_kwargs, **options}
+        merge = int(settings.get("merge_size", processor.merge_size)) * self.info.pool_factor
+        stride = int(settings.get("patch_size", processor.patch_size)) * merge
+        limit = int(settings.get("max_video_frame_tokens", processor.max_video_frame_tokens))
         frames, timestamps = [], []
         for video in videos:
             sampled, times = prepare_video(
@@ -136,12 +173,14 @@ class AscendMuseGlimmerProcessor(MuseGlimmerMultiModalProcessor):
                 temporal=int(settings.get("temporal_patch_size", processor.temporal_patch_size)),
                 frame_limit=int(settings.get("num_frames", processor.num_frames)),
             )
+            if settings.get("do_resize", processor.do_resize):
+                sampled = resize_video_rgb(sampled, stride, limit)
             frames.append(sampled)
             timestamps.extend(times)
 
         # Transformers 5.19 uses merge_size only for video resizing. Use the
         # pooled stride here without changing the image processor or patch size.
-        options["merge_size"] = int(processor.merge_size) * self.info.pool_factor
+        options["merge_size"] = merge
         result = super()._call_hf_processor({**hf_data, "videos": frames}, {**hf_kwargs, "videos_kwargs": options})
         result["video_group_timestamps"] = torch.tensor(timestamps, dtype=torch.float64, device="cpu")
         return result

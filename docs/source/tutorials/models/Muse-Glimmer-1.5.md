@@ -6,7 +6,7 @@
 
 ## 支持状态
 
-**🟡 未验证。** [Meta 入门指南](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/GETTING_STARTED.md)说明原生引擎适配仍在进行中。其 vLLM 示例使用 NVIDIA Blackwell 的 NVFP4 模型和[草案 PR 75696](https://github.com/vllm-project/vllm/pull/75696)。本分支使用 BF16 权重，复用 [vLLM 0.35](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/models/muse_glimmer.py) 的文本模型和视觉层，为 1.5 修正矩形位置插值、视频采样和时间戳。视频按时间组分块编码，2×2 平均池化后再做空间合并。配置仍需 NPU 实测。
+**🟡 未验证。** [Meta 入门指南](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/GETTING_STARTED.md)说明原生引擎适配仍在进行中。其 vLLM 示例使用 NVIDIA Blackwell 的 NVFP4 模型和[已合并的 PR 75696](https://github.com/vllm-project/vllm/pull/75696)。本分支使用 BF16 权重，复用 [vLLM 0.35](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/models/muse_glimmer.py) 的文本模型和视觉层，为 1.5 修正矩形位置插值、视频采样和时间戳。视频按时间组分块编码，2×2 平均池化后再做空间合并。配置仍需 NPU 实测。
 
 | 功能 | 验证范围 |
 | --- | --- |
@@ -17,13 +17,17 @@
 | EP、MoE 专用通信优化 | 稠密模型不适用 |
 | 量化 | 本次仅覆盖 BF16，未验证 INT4 和 NVFP4 |
 
+### 910B3 验证范围
+
+本分支已回移 [FIA 滑窗边界修复](https://github.com/vllm-project/vllm-ascend/pull/27245)。2048 词元的因果窗口包括当前位置，故仅保留前 2047 个位置。升级后请清空旧前缀缓存并重新捕获图。视频加载使用处理器的帧率和帧数，CPU 上的 RGB 字节帧采用 Lanczos 缩放。CPU 模拟已检查目标和助手的滑窗、旋转位置、混合输入、前缀复用和贪心解码。尚未在 910B3 上使用真实权重验证，不能将上游 950DT 的结果视为 A2 性能或容量数据。
+
 ## 环境准备
 
 按[安装指南](../../getting_started/installation.md)启动与主机驱动匹配的容器，挂载当前分支和模型目录。容器内使用 vLLM 0.35.0、Transformers 5.19.0 和本分支构建的插件。仅使用发行镜像无法加载本地改动。
 
 === "Atlas A2"
 
-    映射四张或两张 A2 卡，确认每张卡的可用显存足以容纳权重分片和运行时开销。
+    本分支以四张 910B3 为主要目标。映射四张或两张 A2 卡，确认每张卡的可用显存足以容纳权重分片和运行时开销。
 
     ```bash
     npu-smi info

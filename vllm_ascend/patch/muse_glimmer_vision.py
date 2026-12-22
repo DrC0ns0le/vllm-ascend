@@ -8,6 +8,8 @@ from collections.abc import Mapping
 
 import numpy as np
 import torch
+from PIL import Image
+from transformers.models.muse_glimmer.video_processing_muse_glimmer import smart_resize
 
 # One full-resolution 4096-token image at a 2x2 spatial merge.
 MAX_PATCHES_PER_CHUNK = 16384
@@ -49,6 +51,34 @@ def prepare_video(item, *, fps: float, temporal: int, frame_limit: int):
         for i in range(0, len(frames), temporal)
     ]
     return frames, times
+
+
+def resize_video_rgb(frames, stride: int, max_tokens: int):
+    """Use the merged vLLM 1.5 Pillow Lanczos path for decoded CPU RGB bytes."""
+    if isinstance(frames, torch.Tensor):
+        if frames.device.type != "cpu" or frames.dtype != torch.uint8:
+            return frames
+        pixels = frames.numpy()
+    elif isinstance(frames, np.ndarray):
+        pixels = frames
+    elif isinstance(frames, (tuple, list)) and isinstance(frames[0], Image.Image):
+        pixels = np.stack([np.asarray(frame) for frame in frames])
+    else:
+        return frames
+    if pixels.ndim != 4 or pixels.dtype != np.uint8:
+        return frames
+    if pixels.shape[1] == 3 and pixels.shape[-1] not in (1, 3, 4):
+        pixels = pixels.transpose(0, 2, 3, 1)
+    if pixels.shape[-1] != 3:
+        return frames
+    height, width = pixels.shape[1:3]
+    h, w = smart_resize(height, width, stride, max_tokens)
+    if (height, width) == (h, w):
+        return frames
+    result = np.empty((len(pixels), h, w, 3), dtype=np.uint8)
+    for i, frame in enumerate(pixels):
+        result[i] = np.asarray(Image.fromarray(frame).resize((w, h), Image.Resampling.LANCZOS))
+    return result
 
 
 def pool_shuffled_video(features: torch.Tensor, groups: int, height: int, width: int) -> torch.Tensor:

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from PIL import Image
 
 from vllm_ascend.patch import muse_glimmer_vision as vision
 
@@ -37,6 +38,17 @@ def test_chunked_video_matches_pool_before_shuffle(monkeypatch, dtype):
         unmerged = video.reshape(*grid.tolist(), 3).permute(0, 3, 1, 2)
         pooled = torch.nn.functional.avg_pool2d(unmerged.float(), kernel_size=2).to(dtype)
         torch.testing.assert_close(actual, _shuffle(pooled.permute(0, 2, 3, 1)))
+
+
+@pytest.mark.parametrize("channels_first", [False, True])
+def test_resize_video_rgb_matches_pillow_lanczos(channels_first):
+    frames = np.random.default_rng(15).integers(0, 256, (3, 129, 203, 3), dtype=np.uint8)
+    source = torch.from_numpy(frames).permute(0, 3, 1, 2) if channels_first else frames
+    actual = vision.resize_video_rgb(source, stride=56, max_tokens=256)
+    expected = np.stack(
+        [np.asarray(Image.fromarray(frame).resize((168, 112), Image.Resampling.LANCZOS)) for frame in frames]
+    )
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_video_sampling_tracks_original_frame_numbers():
