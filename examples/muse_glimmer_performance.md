@@ -1,5 +1,7 @@
 # Muse Glimmer 1.5 BF16 performance notes for TP=4
 
+Start with the [offline A2 910B3 optimization handover](muse_glimmer/README.md) for the pinned sources, four-rank replay commands, correctness checks and experiment plan.
+
 The [launcher](serve_muse_glimmer.sh) enables `enable_full_k_projections` for the target, vision encoder and DFlash-2 assistant. Use this as the accuracy baseline. The plugin default is off. Removing the flag changes all three paths together. The draft-only and replicated alternatives below are CPU experiments with no serving switch.
 
 **Ascend performance and real-weight accuracy remain unverified.** The communication estimates use checkpoint dimensions. The timing experiment uses synthetic projections at those dimensions. Completion comparisons use smaller random models.
